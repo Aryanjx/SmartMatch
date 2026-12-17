@@ -1,23 +1,18 @@
-
 # Python
 __pycache__/
 *.py[cod]
 .venv/
 venv/
 .env
-.env.*
-
+*.db
 # Node
 node_modules/
 dist/
-
 # IDE
 .vscode/
 .idea/
-
-# Personal files
+# Personal data
 uploads/
 *.pdf
-
 # Logs
 *.log
