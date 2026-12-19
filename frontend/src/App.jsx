@@ -1,116 +1,742 @@
-import { useEffect, useMemo, useState } from 'react'
-import { Activity, BriefcaseBusiness, FileText, LayoutDashboard, Plus, Upload, Trash2, Search, Sparkles, Users, X, RefreshCw, AlertCircle, CheckCircle2, ChevronRight, GraduationCap } from 'lucide-react'
+
+import { useEffect, useState } from 'react'
+import {
+  Activity, Upload, FileText, BriefcaseBusiness,
+  Sparkles, Trash2, CheckCircle2, AlertCircle,
+  ArrowRight, Target, BrainCircuit, TrendingUp,
+  RefreshCw, Clock3, ChevronRight, Zap
+} from 'lucide-react'
 import api from './api'
 
-const initialStats = { total_resumes: 0, total_jobs: 0 }
-const cx = (...items) => items.filter(Boolean).join(' ')
+const cx = (...classes) => classes.filter(Boolean).join(' ')
 
-function StatCard({ icon: Icon, label, value, note }) {
-  return <div className="rounded-2xl border border-slate-800 bg-slate-900/70 p-5">
-    <div className="flex items-center justify-between"><span className="text-sm text-slate-400">{label}</span><span className="rounded-xl bg-indigo-500/10 p-2 text-indigo-300"><Icon size={19}/></span></div>
-    <div className="mt-4 text-3xl font-semibold text-white">{value}</div><div className="mt-1 text-xs text-slate-500">{note}</div>
-  </div>
+function Card({ children, className = '' }) {
+  return (
+    <section className={cx(
+      'rounded-2xl border border-slate-800 bg-slate-900/60 p-5',
+      className
+    )}>
+      {children}
+    </section>
+  )
 }
 
 function ScoreBar({ label, value }) {
-  return <div><div className="mb-1 flex justify-between text-xs"><span className="text-slate-400">{label}</span><span className="text-slate-200">{Number(value).toFixed(1)}%</span></div><div className="h-1.5 overflow-hidden rounded-full bg-slate-800"><div className="h-full rounded-full bg-indigo-400" style={{ width: `${Math.max(0, Math.min(100, value))}%` }}/></div></div>
+  const score = Math.max(0, Math.min(100, Number(value) || 0))
+
+  return (
+    <div>
+      <div className="mb-2 flex justify-between text-xs">
+        <span className="text-slate-400">{label}</span>
+        <span className="font-medium text-white">{score.toFixed(1)}%</span>
+      </div>
+      <div className="h-2 overflow-hidden rounded-full bg-slate-800">
+        <div
+          className="h-full rounded-full bg-emerald-400 transition-all duration-700"
+          style={{ width: `${score}%` }}
+        />
+      </div>
+    </div>
+  )
+}
+
+function EmptyState({ icon: Icon, title, description }) {
+  return (
+    <div className="flex flex-col items-center py-12 text-center">
+      <div className="rounded-2xl bg-emerald-500/10 p-4 text-emerald-300">
+        <Icon size={28} />
+      </div>
+      <h3 className="mt-4 font-medium text-white">{title}</h3>
+      <p className="mt-2 max-w-sm text-sm text-slate-500">
+        {description}
+      </p>
+    </div>
+  )
 }
 
 export default function App() {
-  const [stats, setStats] = useState(initialStats)
   const [resumes, setResumes] = useState([])
-  const [jobs, setJobs] = useState([])
-  const [selectedJob, setSelectedJob] = useState('')
-  const [matches, setMatches] = useState([])
-  const [matchJob, setMatchJob] = useState(null)
+  const [selectedResume, setSelectedResume] = useState('')
   const [file, setFile] = useState(null)
-  const [title, setTitle] = useState('')
+
+  const [jobTitle, setJobTitle] = useState('')
   const [description, setDescription] = useState('')
-  const [experience, setExperience] = useState('0')
-  const [education, setEducation] = useState('')
-  const [busy, setBusy] = useState(false)
-  const [message, setMessage] = useState('')
+
+  const [result, setResult] = useState(null)
+  const [activeTab, setActiveTab] = useState('analyze')
+
+  const [loading, setLoading] = useState(false)
+  const [uploading, setUploading] = useState(false)
   const [error, setError] = useState('')
-  const [query, setQuery] = useState('')
-  const [tab, setTab] = useState('overview')
+  const [message, setMessage] = useState('')
 
-  const refresh = async () => {
+  const refreshResumes = async () => {
     try {
-      const [s, r, j] = await Promise.all([api.get('/api/dashboard'), api.get('/api/resumes'), api.get('/api/jobs')])
-      setStats(s.data); setResumes(r.data); setJobs(j.data)
-      if (!selectedJob && j.data.length) setSelectedJob(String(j.data[0].id))
-    } catch { setError('Cannot connect to the backend. Make sure FastAPI is running on port 8000.') }
-  }
-  useEffect(() => { refresh() }, [])
-  useEffect(() => { if (selectedJob) loadMatches(selectedJob) }, [selectedJob])
+      const response = await api.get('/api/resumes')
+      setResumes(response.data)
 
-  const loadMatches = async (id) => {
-    try { const response = await api.get(`/api/jobs/${id}/matches`); setMatches(response.data.matches); setMatchJob(response.data.job) }
-    catch { setMatches([]); setMatchJob(null) }
+      setSelectedResume(current => {
+        if (response.data.some(r => String(r.id) === current)) {
+          return current
+        }
+        return response.data.length
+          ? String(response.data[0].id)
+          : ''
+      })
+    } catch (err) {
+      setError(err.response?.data?.detail || 'Unable to load your resumes.')
+    }
   }
-  const notify = (text) => { setMessage(text); setError(''); window.setTimeout(() => setMessage(''), 3500) }
-  const fail = (err) => { setError(err.response?.data?.detail || err.message || 'Something went wrong.'); setMessage('') }
 
-  const upload = async (event) => {
+  useEffect(() => {
+    refreshResumes()
+  }, [])
+
+  const selectedResumeData = resumes.find(
+    r => String(r.id) === selectedResume
+  )
+
+  const uploadResume = async (event) => {
     event.preventDefault()
-    if (!file) return setError('Choose a PDF resume first.')
-    setBusy(true); setError(''); setMessage('')
-    try {
-      const body = new FormData(); body.append('file', file)
-      const response = await api.post('/api/resumes', body)
-      notify(`${response.data.filename} uploaded successfully.`); setFile(null)
-      event.target.reset(); await refresh()
-      if (selectedJob) await loadMatches(selectedJob)
-    } catch (err) { fail(err) } finally { setBusy(false) }
-  }
-  const createJob = async (event) => {
-    event.preventDefault(); setBusy(true); setError(''); setMessage('')
-    try {
-      const response = await api.post('/api/jobs', { title, description, min_experience: Number(experience), education })
-      notify('Job description saved.'); setTitle(''); setDescription(''); setExperience('0'); setEducation('')
-      await refresh(); setSelectedJob(String(response.data.id)); setTab('rankings')
-    } catch (err) { fail(err) } finally { setBusy(false) }
-  }
-  const removeResume = async (id) => {
-    if (!window.confirm('Delete this resume?')) return
-    try { await api.delete(`/api/resumes/${id}`); notify('Resume deleted.'); await refresh(); if (selectedJob) await loadMatches(selectedJob) } catch (err) { fail(err) }
-  }
-  const removeJob = async (id) => {
-    if (!window.confirm('Delete this job description?')) return
-    try { await api.delete(`/api/jobs/${id}`); notify('Job deleted.'); setSelectedJob(''); setMatches([]); await refresh() } catch (err) { fail(err) }
-  }
-  const filteredResumes = useMemo(() => resumes.filter(r => r.filename.toLowerCase().includes(query.toLowerCase())), [resumes, query])
 
-  const nav = [
-    { id: 'overview', label: 'Overview', icon: LayoutDashboard },
-    { id: 'resumes', label: 'Resumes', icon: FileText },
-    { id: 'jobs', label: 'Job descriptions', icon: BriefcaseBusiness },
-    { id: 'rankings', label: 'Candidate rankings', icon: Sparkles },
+    if (!file) {
+      setError('Please select a PDF resume.')
+      return
+    }
+
+    if (file.size > 10 * 1024 * 1024) {
+      setError('Resume must be smaller than 10 MB.')
+      return
+    }
+
+    setUploading(true)
+    setError('')
+    setMessage('')
+
+    try {
+      const formData = new FormData()
+      formData.append('file', file)
+
+      const response = await api.post('/api/resumes', formData, {
+        headers: { 'Content-Type': 'multipart/form-data' }
+      })
+
+      setMessage('Resume uploaded successfully.')
+      setFile(null)
+
+      await refreshResumes()
+      setSelectedResume(String(response.data.id))
+    } catch (err) {
+      setError(
+        err.response?.data?.detail || 'Resume upload failed.'
+      )
+    } finally {
+      setUploading(false)
+    }
+  }
+
+  const analyzeJob = async (event) => {
+    event.preventDefault()
+
+    setError('')
+    setMessage('')
+    setResult(null)
+
+    if (!selectedResume) {
+      setError('Upload and select a resume first.')
+      return
+    }
+
+    if (description.trim().length < 30) {
+      setError('Please provide a job description of at least 30 characters.')
+      return
+    }
+
+    setLoading(true)
+
+    try {
+      const title = jobTitle.trim() || 'Job opportunity'
+
+      // Save the job under the authenticated user.
+      const jobResponse = await api.post('/api/jobs', {
+        title,
+        description,
+        min_experience: 0,
+        education: ''
+      })
+
+      // Run the existing matching engine.
+      const matchResponse = await api.get(
+        `/api/jobs/${jobResponse.data.id}/matches`
+      )
+
+      const match = matchResponse.data.matches.find(
+        item => String(item.resume_id) === selectedResume
+      )
+
+      if (!match) {
+        throw new Error('No matching result found for this resume.')
+      }
+
+      setResult({
+        ...match,
+        job: matchResponse.data.job,
+        jobId: jobResponse.data.id
+      })
+
+      setMessage('Your compatibility report is ready.')
+      setActiveTab('analyze')
+
+    } catch (err) {
+      setError(
+        err.response?.data?.detail ||
+        err.message ||
+        'Unable to analyze this job.'
+      )
+    } finally {
+      setLoading(false)
+    }
+  }
+
+  const deleteResume = async (id) => {
+    if (!window.confirm('Delete this resume?')) return
+
+    try {
+      await api.delete(`/api/resumes/${id}`)
+
+      if (selectedResume === String(id)) {
+        setSelectedResume('')
+      }
+
+      setResult(null)
+      setMessage('Resume deleted.')
+      await refreshResumes()
+    } catch (err) {
+      setError(err.response?.data?.detail || 'Could not delete resume.')
+    }
+  }
+
+  const recommendations = result
+    ? [
+        ...result.missing_skills.map(skill =>
+          `Consider learning or demonstrating ${skill} through a practical project.`
+        ),
+        ...(result.experience_score < 100
+          ? ['Highlight relevant internships, projects and practical experience in your resume.']
+          : []),
+        ...(result.semantic_score < 60
+          ? ['Use more job-relevant terminology when describing your existing experience and projects.']
+          : []),
+        ...(result.matched_skills.length
+          ? ['Bring your strongest matching technical skills closer to the top of your resume.']
+          : [])
+      ]
+    : []
+
+  const navigation = [
+    { id: 'analyze', label: 'Analyze a job', icon: Target },
+    { id: 'resumes', label: 'My resumes', icon: FileText }
   ]
-  return <div className="min-h-screen bg-[#080e1b] text-slate-200">
-    <aside className="fixed inset-y-0 left-0 z-20 hidden w-64 border-r border-slate-800 bg-[#0b1220] p-5 lg:flex lg:flex-col">
-      <div className="flex items-center gap-3 px-2 py-3"><div className="rounded-xl bg-indigo-500 p-2 text-white"><Activity size={21}/></div><div><div className="font-semibold tracking-wide text-white">SmartMatch</div><div className="text-[10px] uppercase tracking-[.2em] text-slate-500">Resume intelligence</div></div></div>
-      <div className="mt-10 text-[10px] font-semibold uppercase tracking-[.2em] text-slate-600">Workspace</div>
-      <nav className="mt-3 space-y-1">{nav.map(item => <button key={item.id} onClick={() => setTab(item.id)} className={cx('flex w-full items-center gap-3 rounded-xl px-3 py-3 text-left text-sm transition', tab === item.id ? 'bg-indigo-500/15 text-indigo-200' : 'text-slate-400 hover:bg-slate-800/70 hover:text-white')}><item.icon size={17}/>{item.label}{tab === item.id && <ChevronRight className="ml-auto" size={15}/>}</button>)}</nav>
-      <div className="mt-auto rounded-2xl border border-indigo-400/15 bg-indigo-500/5 p-4"><div className="flex items-center gap-2 text-sm font-medium text-indigo-200"><Sparkles size={15}/> Matching engine</div><p className="mt-2 text-xs leading-5 text-slate-500">Transparent relevance scoring to support human review.</p></div>
-    </aside>
-    <main className="lg:pl-64">
-      <header className="sticky top-0 z-10 flex items-center justify-between border-b border-slate-800 bg-[#080e1b]/90 px-5 py-4 backdrop-blur md:px-8"><div><div className="text-xs text-slate-500">Workspace / {nav.find(n => n.id === tab)?.label}</div><h1 className="mt-1 text-lg font-semibold text-white">{tab === 'overview' ? 'Dashboard' : nav.find(n => n.id === tab)?.label}</h1></div><button onClick={refresh} className="flex items-center gap-2 rounded-xl border border-slate-700 px-3 py-2 text-xs text-slate-300 hover:bg-slate-800"><RefreshCw size={14}/> Refresh</button></header>
-      <div className="border-b border-slate-800 bg-[#0b1220] px-4 py-2 lg:hidden"><div className="flex gap-1 overflow-x-auto">{nav.map(n => <button key={n.id} onClick={() => setTab(n.id)} className={cx('whitespace-nowrap rounded-lg px-3 py-2 text-xs', tab === n.id ? 'bg-indigo-500/20 text-indigo-200' : 'text-slate-400')}>{n.label}</button>)}</div></div>
-      <div className="mx-auto max-w-7xl p-5 md:p-8">
-        {(message || error) && <div className={cx('mb-5 flex items-start gap-2 rounded-xl border px-4 py-3 text-sm', error ? 'border-rose-500/20 bg-rose-500/10 text-rose-200' : 'border-emerald-500/20 bg-emerald-500/10 text-emerald-200')}>{error ? <AlertCircle size={17}/> : <CheckCircle2 size={17}/>}<span>{error || message}</span><button className="ml-auto" onClick={() => { setError(''); setMessage('') }}><X size={15}/></button></div>}
-        {tab === 'overview' && <>
-          <div className="mb-7 flex flex-col justify-between gap-3 sm:flex-row sm:items-end"><div><div className="text-sm text-indigo-300">Welcome to SmartMatch</div><h2 className="mt-1 text-2xl font-semibold text-white">Your hiring workspace</h2><p className="mt-2 text-sm text-slate-500">Organize resumes, analyze job requirements, and compare candidate relevance.</p></div><button onClick={() => setTab('jobs')} className="flex items-center justify-center gap-2 rounded-xl bg-indigo-500 px-4 py-2.5 text-sm font-medium text-white hover:bg-indigo-400"><Plus size={16}/> Create job</button></div>
-          <div className="grid gap-4 sm:grid-cols-2 xl:grid-cols-3"><StatCard icon={Users} label="Resumes uploaded" value={stats.total_resumes} note="Candidate profiles stored"/><StatCard icon={BriefcaseBusiness} label="Job descriptions" value={stats.total_jobs} note="Roles available to match"/><StatCard icon={Sparkles} label="Matching engine" value="Ready" note="TF-IDF + skills-based scoring"/></div>
-          <div className="mt-7 grid gap-5 xl:grid-cols-[1.1fr_.9fr]">
-            <section className="rounded-2xl border border-slate-800 bg-slate-900/50 p-5"><div className="mb-4 flex items-center gap-2"><Upload size={18} className="text-indigo-300"/><h3 className="font-semibold text-white">Upload a resume</h3></div><form onSubmit={upload} className="rounded-xl border border-dashed border-slate-700 bg-slate-950/40 p-5"><input type="file" accept="application/pdf,.pdf" onChange={e => setFile(e.target.files?.[0] || null)} className="block w-full text-sm text-slate-400 file:mr-3 file:rounded-lg file:border-0 file:bg-indigo-500/15 file:px-3 file:py-2 file:text-xs file:font-medium file:text-indigo-200 hover:file:bg-indigo-500/25"/><p className="mt-3 text-xs text-slate-500">PDF only · Maximum 10 MB · Text-based PDFs</p><button disabled={busy} className="mt-4 w-full rounded-xl bg-indigo-500 px-4 py-2.5 text-sm font-medium text-white disabled:opacity-50">{busy ? 'Please wait…' : 'Upload and analyze'}</button></form></section>
-            <section className="rounded-2xl border border-slate-800 bg-slate-900/50 p-5"><div className="mb-4 flex items-center justify-between"><h3 className="font-semibold text-white">Recent resumes</h3><button onClick={() => setTab('resumes')} className="text-xs text-indigo-300">View all</button></div>{resumes.slice(0, 5).length ? resumes.slice(0, 5).map(r => <div key={r.id} className="flex items-center gap-3 border-b border-slate-800 py-3 last:border-0"><div className="rounded-lg bg-slate-800 p-2 text-indigo-300"><FileText size={16}/></div><div className="min-w-0 flex-1"><div className="truncate text-sm text-slate-200">{r.filename}</div><div className="text-xs text-slate-500">{r.skills.length} skills detected</div></div></div>) : <p className="py-8 text-center text-sm text-slate-500">No resumes uploaded yet.</p>}</section>
+
+  return (
+    <div className="min-h-screen bg-[#07130f] text-slate-200">
+
+      {/* Sidebar */}
+      <aside className="fixed inset-y-0 left-0 z-20 hidden w-64 flex-col border-r border-slate-800 bg-[#0a1913] p-5 lg:flex">
+        <div className="flex items-center gap-3 px-2 py-3">
+          <div className="rounded-xl bg-emerald-500 p-2 text-white">
+            <Activity size={22} />
           </div>
-        </>}
-        {tab === 'resumes' && <section className="rounded-2xl border border-slate-800 bg-slate-900/50 p-5"><div className="mb-5 flex flex-col justify-between gap-3 sm:flex-row sm:items-center"><div><h2 className="font-semibold text-white">Resume library</h2><p className="mt-1 text-xs text-slate-500">Uploaded PDF resumes and extracted profile signals.</p></div><div className="relative"><Search className="absolute left-3 top-2.5 text-slate-500" size={15}/><input value={query} onChange={e => setQuery(e.target.value)} placeholder="Search filename…" className="rounded-xl border border-slate-700 bg-slate-950 py-2 pl-9 pr-3 text-sm outline-none focus:border-indigo-400"/></div></div>{filteredResumes.length ? <div className="space-y-3">{filteredResumes.map(r => <div key={r.id} className="rounded-xl border border-slate-800 bg-slate-950/50 p-4"><div className="flex items-start justify-between gap-3"><div className="flex min-w-0 items-center gap-3"><FileText className="shrink-0 text-indigo-300"/><div className="min-w-0"><div className="truncate text-sm font-medium text-white">{r.filename}</div><div className="mt-1 text-xs text-slate-500">{r.experience_years} years detected · {r.education || 'Education not detected'}</div></div></div><button onClick={() => removeResume(r.id)} title="Delete resume" className="rounded-lg p-2 text-slate-500 hover:bg-rose-500/10 hover:text-rose-300"><Trash2 size={16}/></button></div><div className="mt-3 flex flex-wrap gap-2">{r.skills.map(skill => <span key={skill} className="rounded-full bg-indigo-500/10 px-2.5 py-1 text-[11px] text-indigo-200">{skill}</span>)}</div></div>)}</div> : <p className="py-12 text-center text-sm text-slate-500">No matching resumes. Upload a PDF from the Overview tab.</p>}</section>}
-        {tab === 'jobs' && <div className="grid gap-5 xl:grid-cols-[1fr_.9fr]"><section className="rounded-2xl border border-slate-800 bg-slate-900/50 p-5"><h2 className="font-semibold text-white">Add a job description</h2><p className="mt-1 text-xs text-slate-500">Paste the role requirements to create a matching target.</p><form onSubmit={createJob} className="mt-5 space-y-4"><label className="block text-xs text-slate-400">Job title<input required minLength="2" value={title} onChange={e => setTitle(e.target.value)} placeholder="e.g. Software Engineer Intern" className="mt-2 w-full rounded-xl border border-slate-700 bg-slate-950 px-3 py-2.5 text-sm text-white outline-none focus:border-indigo-400"/></label><label className="block text-xs text-slate-400">Job description<textarea required minLength="30" rows="9" value={description} onChange={e => setDescription(e.target.value)} placeholder="Paste responsibilities, required skills, qualifications…" className="mt-2 w-full resize-y rounded-xl border border-slate-700 bg-slate-950 px-3 py-2.5 text-sm text-white outline-none focus:border-indigo-400"/></label><div className="grid gap-3 sm:grid-cols-2"><label className="block text-xs text-slate-400">Minimum experience (years)<input type="number" min="0" max="50" step="0.5" value={experience} onChange={e => setExperience(e.target.value)} className="mt-2 w-full rounded-xl border border-slate-700 bg-slate-950 px-3 py-2.5 text-sm text-white outline-none"/></label><label className="block text-xs text-slate-400">Education requirement (optional)<input value={education} onChange={e => setEducation(e.target.value)} placeholder="e.g. bachelor" className="mt-2 w-full rounded-xl border border-slate-700 bg-slate-950 px-3 py-2.5 text-sm text-white outline-none"/></label></div><button disabled={busy} className="w-full rounded-xl bg-indigo-500 px-4 py-3 text-sm font-medium text-white disabled:opacity-50">{busy ? 'Saving…' : 'Save job and rank candidates'}</button></form></section><section className="rounded-2xl border border-slate-800 bg-slate-900/50 p-5"><h2 className="font-semibold text-white">Saved jobs</h2><div className="mt-4 space-y-3">{jobs.length ? jobs.map(j => <div key={j.id} className="rounded-xl border border-slate-800 bg-slate-950/50 p-4"><div className="flex items-start justify-between gap-2"><button onClick={() => { setSelectedJob(String(j.id)); setTab('rankings') }} className="text-left"><div className="font-medium text-white">{j.title}</div><div className="mt-1 text-xs text-slate-500">{j.skills.length} skills detected · {j.min_experience} years minimum</div></button><button onClick={() => removeJob(j.id)} className="p-2 text-slate-500 hover:text-rose-300"><Trash2 size={15}/></button></div><div className="mt-3 flex flex-wrap gap-1.5">{j.skills.slice(0, 8).map(s => <span key={s} className="rounded-full bg-slate-800 px-2 py-1 text-[10px] text-slate-400">{s}</span>)}</div></div>) : <p className="py-10 text-center text-sm text-slate-500">No job descriptions added yet.</p>}</div></section></div>}
-        {tab === 'rankings' && <section className="rounded-2xl border border-slate-800 bg-slate-900/50 p-5"><div className="flex flex-col justify-between gap-3 sm:flex-row sm:items-center"><div><h2 className="font-semibold text-white">Candidate rankings</h2><p className="mt-1 text-xs text-slate-500">Compare resume relevance against a saved job description.</p></div><select value={selectedJob} onChange={e => setSelectedJob(e.target.value)} className="rounded-xl border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-white outline-none"><option value="">Select a job</option>{jobs.map(j => <option key={j.id} value={j.id}>{j.title}</option>)}</select></div>{matchJob && <div className="mt-4 rounded-xl border border-indigo-500/20 bg-indigo-500/5 p-3 text-xs text-indigo-200">Ranking for: <strong>{matchJob.title}</strong> · {matchJob.skills.length} detected job skills</div>}{matches.length ? <div className="mt-5 space-y-4">{matches.map((m, index) => <article key={m.resume_id} className="rounded-xl border border-slate-800 bg-slate-950/50 p-4"><div className="flex flex-col justify-between gap-4 md:flex-row"><div className="flex min-w-0 items-center gap-3"><div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-indigo-500/15 text-sm font-semibold text-indigo-200">#{index + 1}</div><div className="min-w-0"><div className="truncate font-medium text-white">{m.filename}</div><div className="mt-1 text-xs text-slate-500">{m.experience_years} years · {m.education || 'Education not detected'}</div></div></div><div className="flex items-center gap-3"><div className="text-right"><div className="text-2xl font-semibold text-white">{m.score}%</div><div className="text-[10px] uppercase tracking-wider text-slate-500">Relevance score</div></div></div></div><div className="mt-5 grid gap-3 sm:grid-cols-2 xl:grid-cols-4"><ScoreBar label="Semantic similarity · 40%" value={m.semantic_score}/><ScoreBar label="Skills overlap · 35%" value={m.skills_score}/><ScoreBar label="Experience · 15%" value={m.experience_score}/><ScoreBar label="Education · 10%" value={m.education_score}/></div><div className="mt-4 grid gap-3 md:grid-cols-2"><div><div className="mb-2 text-[11px] font-semibold uppercase tracking-wider text-emerald-300">Matched skills</div><div className="flex flex-wrap gap-1.5">{m.matched_skills.length ? m.matched_skills.map(s => <span key={s} className="rounded-full bg-emerald-500/10 px-2 py-1 text-[10px] text-emerald-200">{s}</span>) : <span className="text-xs text-slate-500">No matched skills detected</span>}</div></div><div><div className="mb-2 text-[11px] font-semibold uppercase tracking-wider text-amber-300">Skills not found in resume</div><div className="flex flex-wrap gap-1.5">{m.missing_skills.length ? m.missing_skills.map(s => <span key={s} className="rounded-full bg-amber-500/10 px-2 py-1 text-[10px] text-amber-200">{s}</span>) : <span className="text-xs text-slate-500">None detected</span>}</div></div></div></article>)}</div> : <div className="py-14 text-center"><GraduationCap className="mx-auto text-slate-600" size={30}/><p className="mt-3 text-sm text-slate-400">{selectedJob ? 'No resumes available to rank. Upload some resumes first.' : 'Select a job description to view candidate rankings.'}</p></div>}<p className="mt-5 border-t border-slate-800 pt-4 text-[11px] leading-5 text-slate-500">Scoring is an experimental, explainable relevance heuristic—not a hiring probability or a decision. It uses extracted text, a fixed skills list and user-entered job requirements. Human review is required; missing terms may reflect extraction limitations.</p></section>}
-      </div>
-    </main>
-  </div>
+          <div>
+            <div className="font-semibold text-white">SmartMatch</div>
+            <div className="text-[10px] uppercase tracking-[.2em] text-slate-500">
+              Career intelligence
+            </div>
+          </div>
+        </div>
+
+        <div className="mt-10 text-[10px] font-semibold uppercase tracking-[.2em] text-slate-600">
+          Workspace
+        </div>
+
+        <nav className="mt-3 space-y-1">
+          {navigation.map(item => (
+            <button
+              key={item.id}
+              onClick={() => setActiveTab(item.id)}
+              className={cx(
+                'flex w-full items-center gap-3 rounded-xl px-3 py-3 text-left text-sm transition',
+                activeTab === item.id
+                  ? 'bg-emerald-500/15 text-emerald-200'
+                  : 'text-slate-400 hover:bg-slate-800 hover:text-white'
+              )}
+            >
+              <item.icon size={18} />
+              {item.label}
+              {activeTab === item.id && (
+                <ChevronRight size={15} className="ml-auto" />
+              )}
+            </button>
+          ))}
+        </nav>
+
+        <div className="mt-auto rounded-2xl border border-emerald-400/15 bg-emerald-500/5 p-4">
+          <Sparkles size={18} className="text-emerald-300" />
+          <p className="mt-3 text-sm font-medium text-white">
+            Your career copilot
+          </p>
+          <p className="mt-2 text-xs leading-5 text-slate-500">
+            Understand your job compatibility and discover ways to improve.
+          </p>
+        </div>
+      </aside>
+
+      {/* Main */}
+      <main className="lg:pl-64">
+
+        <header className="sticky top-0 z-10 flex items-center justify-between border-b border-slate-800 bg-[#07130f]/90 px-5 py-4 backdrop-blur md:px-8">
+          <div>
+            <p className="text-xs text-slate-500">
+              Workspace / {navigation.find(n => n.id === activeTab)?.label}
+            </p>
+            <h1 className="mt-1 font-semibold text-white">
+              {activeTab === 'analyze' ? 'Job compatibility' : 'Resume library'}
+            </h1>
+          </div>
+
+          <button
+            onClick={refreshResumes}
+            className="flex items-center gap-2 rounded-xl border border-slate-700 px-3 py-2 text-xs text-slate-300 hover:bg-slate-800"
+          >
+            <RefreshCw size={14} />
+            Refresh
+          </button>
+        </header>
+
+        {/* Mobile navigation */}
+        <div className="flex gap-2 overflow-x-auto border-b border-slate-800 px-4 py-3 lg:hidden">
+          {navigation.map(item => (
+            <button
+              key={item.id}
+              onClick={() => setActiveTab(item.id)}
+              className={cx(
+                'whitespace-nowrap rounded-lg px-4 py-2 text-xs',
+                activeTab === item.id
+                  ? 'bg-emerald-500/20 text-emerald-200'
+                  : 'text-slate-400'
+              )}
+            >
+              {item.label}
+            </button>
+          ))}
+        </div>
+
+        <div className="mx-auto max-w-7xl space-y-6 p-5 md:p-8">
+
+          {(error || message) && (
+            <div className={cx(
+              'flex items-center gap-3 rounded-xl border p-4 text-sm',
+              error
+                ? 'border-rose-500/20 bg-rose-500/10 text-rose-200'
+                : 'border-emerald-500/20 bg-emerald-500/10 text-emerald-200'
+            )}>
+              {error
+                ? <AlertCircle size={18} />
+                : <CheckCircle2 size={18} />}
+              <span>{error || message}</span>
+              <button
+                onClick={() => { setError(''); setMessage('') }}
+                className="ml-auto"
+              >
+                ×
+              </button>
+            </div>
+          )}
+
+          {/* Analyze page */}
+          {activeTab === 'analyze' && (
+            <>
+              <div>
+                <p className="text-sm font-medium text-emerald-300">
+                  Your personal career assistant
+                </p>
+                <h2 className="mt-2 text-3xl font-semibold tracking-tight text-white">
+                  Find your next opportunity.
+                </h2>
+                <p className="mt-3 max-w-2xl text-sm leading-6 text-slate-400">
+                  Upload your resume, paste a job description and discover
+                  how well your profile matches the opportunity.
+                </p>
+              </div>
+
+              <div className="grid gap-5 xl:grid-cols-2">
+
+                {/* Resume selection */}
+                <Card>
+                  <div className="flex items-center gap-3">
+                    <div className="rounded-xl bg-emerald-500/10 p-3 text-emerald-300">
+                      <FileText size={21} />
+                    </div>
+                    <div>
+                      <h3 className="font-semibold text-white">
+                        01. Your resume
+                      </h3>
+                      <p className="text-xs text-slate-500">
+                        Select an existing resume or upload a new one.
+                      </p>
+                    </div>
+                  </div>
+
+                  <div className="mt-6">
+                    <label className="mb-2 block text-xs text-slate-400">
+                      Select resume
+                    </label>
+
+                    <select
+                      value={selectedResume}
+                      onChange={e => setSelectedResume(e.target.value)}
+                      className="w-full rounded-xl border border-slate-700 bg-slate-950 px-4 py-3 text-sm text-white outline-none focus:border-emerald-400"
+                    >
+                      <option value="">Choose your resume</option>
+                      {resumes.map(r => (
+                        <option key={r.id} value={r.id}>
+                          {r.filename}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+
+                  {selectedResumeData && (
+                    <div className="mt-4 rounded-xl bg-emerald-500/5 p-4">
+                      <div className="flex items-center gap-2 text-sm text-emerald-200">
+                        <CheckCircle2 size={16} />
+                        Resume selected
+                      </div>
+                      <p className="mt-2 text-xs text-slate-400">
+                        {selectedResumeData.skills.length} skills detected
+                      </p>
+                      <div className="mt-3 flex flex-wrap gap-2">
+                        {selectedResumeData.skills.slice(0, 8).map(skill => (
+                          <span key={skill} className="rounded-full bg-slate-800 px-2 py-1 text-[10px] text-slate-300">
+                            {skill}
+                          </span>
+                        ))}
+                      </div>
+                    </div>
+                  )}
+
+                  <form onSubmit={uploadResume} className="mt-5 border-t border-slate-800 pt-5">
+                    <label className="mb-2 block text-xs text-slate-400">
+                      Upload another PDF
+                    </label>
+                    <input
+                      type="file"
+                      accept=".pdf,application/pdf"
+                      onChange={e => setFile(e.target.files?.[0] || null)}
+                      className="block w-full text-xs text-slate-400 file:mr-3 file:rounded-lg file:border-0 file:bg-emerald-500/15 file:px-3 file:py-2 file:text-emerald-200"
+                    />
+                    <button
+                      disabled={uploading || !file}
+                      className="mt-3 flex w-full items-center justify-center gap-2 rounded-xl border border-slate-700 py-2.5 text-sm text-white hover:bg-slate-800 disabled:opacity-50"
+                    >
+                      <Upload size={16} />
+                      {uploading ? 'Uploading...' : 'Upload resume'}
+                    </button>
+                  </form>
+                </Card>
+
+                {/* Job input */}
+                <Card>
+                  <div className="flex items-center gap-3">
+                    <div className="rounded-xl bg-emerald-500/10 p-3 text-emerald-300">
+                      <BriefcaseBusiness size={21} />
+                    </div>
+                    <div>
+                      <h3 className="font-semibold text-white">
+                        02. Job opportunity
+                      </h3>
+                      <p className="text-xs text-slate-500">
+                        Add the job you want to apply for.
+                      </p>
+                    </div>
+                  </div>
+
+                  <form onSubmit={analyzeJob} className="mt-6 space-y-4">
+                    <label className="block text-xs text-slate-400">
+                      Job title (optional)
+                      <input
+                        value={jobTitle}
+                        onChange={e => setJobTitle(e.target.value)}
+                        placeholder="e.g. Software Engineer Intern"
+                        className="mt-2 w-full rounded-xl border border-slate-700 bg-slate-950 px-4 py-3 text-sm text-white outline-none focus:border-emerald-400"
+                      />
+                    </label>
+
+                    <label className="block text-xs text-slate-400">
+                      Job description
+                      <textarea
+                        required
+                        minLength={30}
+                        rows={9}
+                        value={description}
+                        onChange={e => setDescription(e.target.value)}
+                        placeholder="Paste the complete job description here, including responsibilities, required skills and qualifications..."
+                        className="mt-2 w-full resize-y rounded-xl border border-slate-700 bg-slate-950 px-4 py-3 text-sm text-white outline-none focus:border-emerald-400"
+                      />
+                    </label>
+
+                    <p className="text-[11px] leading-5 text-slate-500">
+                      Job URL extraction is not connected yet. For now,
+                      paste the job description from the opening.
+                    </p>
+
+                    <button
+                      disabled={loading || uploading || !selectedResume}
+                      className="flex w-full items-center justify-center gap-2 rounded-xl bg-emerald-500 px-4 py-3 text-sm font-semibold text-white transition hover:bg-emerald-400 disabled:opacity-50"
+                    >
+                      {loading ? (
+                        <>
+                          <Activity className="animate-spin" size={17} />
+                          Analyzing compatibility...
+                        </>
+                      ) : (
+                        <>
+                          <Sparkles size={17} />
+                          Analyze my compatibility
+                          <ArrowRight size={16} />
+                        </>
+                      )}
+                    </button>
+                  </form>
+                </Card>
+              </div>
+
+              {/* Results */}
+              {result && (
+                <div className="space-y-5">
+
+                  <div className="flex items-center gap-2">
+                    <BrainCircuit className="text-emerald-300" size={21} />
+                    <h2 className="text-xl font-semibold text-white">
+                      Your compatibility report
+                    </h2>
+                  </div>
+
+                  <Card>
+                    <div className="grid gap-6 md:grid-cols-[220px_1fr] md:items-center">
+                      <div className="flex flex-col items-center justify-center rounded-2xl bg-emerald-500/5 p-6">
+                        <div className="text-5xl font-bold tracking-tight text-white">
+                          {result.score.toFixed(1)}%
+                        </div>
+                        <p className="mt-2 text-xs text-slate-400">
+                          Overall compatibility
+                        </p>
+                        <span className="mt-3 rounded-full bg-emerald-500/15 px-3 py-1 text-xs text-emerald-200">
+                          {result.score >= 80
+                            ? 'Strong match'
+                            : result.score >= 60
+                              ? 'Moderate match'
+                              : 'Needs improvement'}
+                        </span>
+                      </div>
+
+                      <div>
+                        <h3 className="font-semibold text-white">
+                          {result.job?.title || jobTitle || 'Job opportunity'}
+                        </h3>
+                        <p className="mt-2 text-xs text-slate-500">
+                          Based on your selected resume and job requirements.
+                        </p>
+
+                        <div className="mt-6 space-y-5">
+                          <ScoreBar
+                            label="Semantic similarity"
+                            value={result.semantic_score}
+                          />
+                          <ScoreBar
+                            label="Skills compatibility"
+                            value={result.skills_score}
+                          />
+                          <ScoreBar
+                            label="Experience compatibility"
+                            value={result.experience_score}
+                          />
+                          <ScoreBar
+                            label="Education compatibility"
+                            value={result.education_score}
+                          />
+                        </div>
+                      </div>
+                    </div>
+                  </Card>
+
+                  <div className="grid gap-5 md:grid-cols-2">
+                    <Card>
+                      <div className="flex items-center gap-2">
+                        <CheckCircle2 className="text-emerald-400" size={19} />
+                        <h3 className="font-semibold text-white">
+                          Skills you already have
+                        </h3>
+                      </div>
+
+                      <div className="mt-5 flex flex-wrap gap-2">
+                        {result.matched_skills.length ? (
+                          result.matched_skills.map(skill => (
+                            <span key={skill} className="rounded-full bg-emerald-500/10 px-3 py-2 text-xs text-emerald-300">
+                              {skill}
+                            </span>
+                          ))
+                        ) : (
+                          <p className="text-sm text-slate-500">
+                            No matching skills detected.
+                          </p>
+                        )}
+                      </div>
+                    </Card>
+
+                    <Card>
+                      <div className="flex items-center gap-2">
+                        <Target className="text-amber-400" size={19} />
+                        <h3 className="font-semibold text-white">
+                          Skills to improve
+                        </h3>
+                      </div>
+
+                      <div className="mt-5 flex flex-wrap gap-2">
+                        {result.missing_skills.length ? (
+                          result.missing_skills.map(skill => (
+                            <span key={skill} className="rounded-full bg-amber-500/10 px-3 py-2 text-xs text-amber-300">
+                              {skill}
+                            </span>
+                          ))
+                        ) : (
+                          <p className="text-sm text-slate-500">
+                            No missing skills detected.
+                          </p>
+                        )}
+                      </div>
+                    </Card>
+                  </div>
+
+                  <Card>
+                    <div className="flex items-center gap-2">
+                      <TrendingUp className="text-emerald-300" size={20} />
+                      <h3 className="font-semibold text-white">
+                        Personalized recommendations
+                      </h3>
+                    </div>
+
+                    <div className="mt-5 space-y-3">
+                      {recommendations.length ? (
+                        recommendations.map((item, index) => (
+                          <div key={index} className="flex items-start gap-3 rounded-xl bg-slate-950/50 p-3">
+                            <Zap className="mt-0.5 shrink-0 text-amber-300" size={16} />
+                            <p className="text-sm leading-6 text-slate-300">
+                              {item}
+                            </p>
+                          </div>
+                        ))
+                      ) : (
+                        <p className="text-sm text-slate-500">
+                          Your resume covers the detected job requirements.
+                          Continue improving your project and experience descriptions.
+                        </p>
+                      )}
+                    </div>
+                  </Card>
+
+                  <p className="text-xs leading-5 text-slate-500">
+                    This percentage is an experimental compatibility estimate,
+                    not a probability of selection or an employment guarantee.
+                    Recommendations are based on detected resume and job-description
+                    information.
+                  </p>
+                </div>
+              )}
+
+              {!result && (
+                <Card>
+                  <EmptyState
+                    icon={BrainCircuit}
+                    title="Your analysis will appear here"
+                    description="Select a resume, paste a job description and run your first compatibility analysis."
+                  />
+                </Card>
+              )}
+            </>
+          )}
+
+          {/* Resume library */}
+          {activeTab === 'resumes' && (
+            <>
+              <div>
+                <h2 className="text-2xl font-semibold text-white">
+                  My resumes
+                </h2>
+                <p className="mt-2 text-sm text-slate-500">
+                  Manage your personal resume collection.
+                </p>
+              </div>
+
+              <Card>
+                {resumes.length ? (
+                  <div className="space-y-3">
+                    {resumes.map(resume => (
+                      <div
+                        key={resume.id}
+                        className="flex items-center justify-between gap-4 rounded-xl border border-slate-800 bg-slate-950/50 p-4"
+                      >
+                        <div className="flex min-w-0 items-center gap-3">
+                          <div className="rounded-xl bg-emerald-500/10 p-3 text-emerald-300">
+                            <FileText size={20} />
+                          </div>
+                          <div className="min-w-0">
+                            <p className="truncate text-sm font-medium text-white">
+                              {resume.filename}
+                            </p>
+                            <p className="mt-1 text-xs text-slate-500">
+                              {resume.skills.length} skills detected · {resume.experience_years} years experience
+                            </p>
+                          </div>
+                        </div>
+
+                        <div className="flex shrink-0 items-center gap-2">
+                          <button
+                            onClick={() => {
+                              setSelectedResume(String(resume.id))
+                              setActiveTab('analyze')
+                            }}
+                            className="rounded-lg bg-emerald-500/10 px-3 py-2 text-xs text-emerald-200 hover:bg-emerald-500/20"
+                          >
+                            Select
+                          </button>
+                          <button
+                            onClick={() => deleteResume(resume.id)}
+                            className="rounded-lg p-2 text-slate-500 hover:bg-rose-500/10 hover:text-rose-300"
+                            title="Delete resume"
+                          >
+                            <Trash2 size={16} />
+                          </button>
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                ) : (
+                  <EmptyState
+                    icon={FileText}
+                    title="No resumes uploaded"
+                    description="Upload your first resume from the Analyze a job section."
+                  />
+                )}
+              </Card>
+            </>
+          )}
+
+          <footer className="border-t border-slate-800 pt-5 text-center text-xs text-slate-600">
+            SmartMatch · AI-powered career intelligence
+          </footer>
+        </div>
+      </main>
+    </div>
+  )
 }

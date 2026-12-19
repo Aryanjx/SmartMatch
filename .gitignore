@@ -1,18 +1,18 @@
 # Python
 __pycache__/
 *.py[cod]
-.venv/
-venv/
+backend/.venv/
+
+# Environment variables
 .env
+.env.*
+!.env.example
+
+# Database
 *.db
-# Node
-node_modules/
-dist/
-# IDE
-.vscode/
-.idea/
-# Personal data
-uploads/
-*.pdf
-# Logs
-*.log
+*.sqlite
+*.sqlite3
+
+# Frontend
+frontend/node_modules/
+frontend/dist/
