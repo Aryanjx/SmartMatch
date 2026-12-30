@@ -2,58 +2,88 @@ import json
 import os
 
 import fitz
+
 from dotenv import load_dotenv
-from fastapi import FastAPI, UploadFile, File, HTTPException, Request
+
+from fastapi import (
+    FastAPI,
+    UploadFile,
+    File,
+    HTTPException,
+    Request
+)
+
 from fastapi.middleware.cors import CORSMiddleware
-from pydantic import BaseModel, Field
+
+from pydantic import BaseModel
+
 from starlette.middleware.sessions import SessionMiddleware
 
 from google.auth.transport import requests as google_requests
 from google.oauth2 import id_token
 
 from .database import get_connection, init_db
-from .analyzer import (
-    extract_skills,
-    extract_experience,
-    extract_education,
-    calculate_match
+from .analyzer import extract_skills
+
+from .services.resume_parser import parse_resume
+from .services.matching_engine import calculate_match
+from .services.job_extractor import extract_job_from_url
+from .services.recommendation_engine import recommend_jobs
+from .services.skill_gap_analyzer import analyze_skill_gaps
+from .services.resume_assistant import suggest_resume_improvements
+
+from .schemas.analysis import (
+    JobCreate,
+    JobUrlRequest,
+    BookmarkRequest
 )
+
 
 load_dotenv()
 
 GOOGLE_CLIENT_ID = os.getenv("GOOGLE_CLIENT_ID", "")
 SESSION_SECRET = os.getenv("SESSION_SECRET", "")
+
 FRONTEND_ORIGIN = os.getenv(
-    "FRONTEND_ORIGIN", "http://localhost:5173"
+    "FRONTEND_ORIGIN",
+    "http://localhost:5173"
 )
 
-if not SESSION_SECRET:
-    raise RuntimeError("SESSION_SECRET is missing from backend/.env")
+if not GOOGLE_CLIENT_ID or not SESSION_SECRET:
+    raise RuntimeError(
+        "GOOGLE_CLIENT_ID and SESSION_SECRET "
+        "must be configured in backend/.env"
+    )
 
-if not GOOGLE_CLIENT_ID:
-    raise RuntimeError("GOOGLE_CLIENT_ID is missing from backend/.env")
 
+app = FastAPI(
+    title="SmartMatch API",
+    version="4.0.0"
+)
 
-app = FastAPI(title="SmartMatch API", version="3.0.0")
 
 app.add_middleware(
     SessionMiddleware,
     secret_key=SESSION_SECRET,
     session_cookie="smartmatch_session",
-    max_age=60 * 60 * 24 * 7,
+    max_age=604800,
     same_site="lax",
-    https_only=os.getenv("COOKIE_SECURE", "false").lower() == "true",
+    https_only=os.getenv(
+        "COOKIE_SECURE",
+        "false"
+    ).lower() == "true"
 )
+
 
 app.add_middleware(
     CORSMiddleware,
     allow_origins=[
         FRONTEND_ORIGIN,
-        "http://127.0.0.1:5173",
+        "http://127.0.0.1:5173"
     ],
     allow_credentials=True,
-    allow_methods=["GET", "POST", "DELETE", "OPTIONS"],
-    allow_headers=["Content-Type"],
+    allow_methods=["*"],
+    allow_headers=["*"]
 )
 
 
@@ -66,53 +96,101 @@ class GoogleLogin(BaseModel):
     credential: str
 
 
-class JobCreate(BaseModel):
-    title: str = Field(min_length=2, max_length=120)
-    description: str = Field(min_length=30)
-    min_experience: float = Field(default=0, ge=0, le=50)
-    education: str = Field(default="", max_length=80)
-
+# -----------------------------
+# Authentication
+# -----------------------------
 
 def get_current_user(request: Request):
+
     user_id = request.session.get("user_id")
 
     if not user_id:
         raise HTTPException(
-            status_code=401,
-            detail="Please sign in with Google."
+            401,
+            "Please sign in with Google."
         )
 
     with get_connection() as conn:
-        user = conn.execute(
-            "SELECT id, google_id, email, name, picture "
-            "FROM users WHERE id = ?",
+
+        row = conn.execute(
+            """
+            SELECT id, google_id, email, name, picture
+            FROM users
+            WHERE id=?
+            """,
             (user_id,)
         ).fetchone()
 
-    if not user:
+    if not row:
+
         request.session.clear()
+
         raise HTTPException(
-            status_code=401,
-            detail="Session expired. Please sign in again."
+            401,
+            "Session expired. Please sign in again."
         )
 
-    return dict(user)
+    return dict(row)
 
 
-def row_to_resume(row):
+def resume_dict(row):
+
     item = dict(row)
-    item["skills"] = json.loads(item.pop("skills"))
-    item.pop("text", None)
-    item.pop("user_id", None)
+
+    item["skills"] = json.loads(
+        item.get("skills") or "[]"
+    )
+
+    item["parsed"] = json.loads(
+        item.pop("parsed_json", "{}") or "{}"
+    )
+
     return item
 
 
-def row_to_job(row):
+def job_dict(row):
+
     item = dict(row)
-    item["skills"] = json.loads(item.pop("skills"))
-    item.pop("description", None)
-    item.pop("user_id", None)
+
+    item["skills"] = json.loads(
+        item.get("skills") or "[]"
+    )
+
     return item
+
+
+def owned_resume(conn, resume_id, user_id):
+
+    row = conn.execute(
+        """
+        SELECT *
+        FROM resumes
+        WHERE id=? AND user_id=?
+        """,
+        (resume_id, user_id)
+    ).fetchone()
+
+    if not row:
+        raise HTTPException(404, "Resume not found.")
+
+    return resume_dict(row)
+
+
+def owned_job(conn, job_id, user_id):
+
+    row = conn.execute(
+        """
+        SELECT *
+        FROM jobs
+        WHERE id=? AND user_id=?
+        """,
+        (job_id, user_id)
+    ).fetchone()
+
+    if not row:
+        raise HTTPException(404, "Job not found.")
+
+    return job_dict(row)
 
 
 @app.get("/")
@@ -125,89 +203,102 @@ def health():
     return {"status": "healthy"}
 
 
-# ---------------- AUTHENTICATION ----------------
-
 @app.post("/api/auth/google")
-def google_login(data: GoogleLogin, request: Request):
+def google_login(
+    data: GoogleLogin,
+    request: Request
+):
 
     try:
-        google_user = id_token.verify_oauth2_token(
+
+        info = id_token.verify_oauth2_token(
             data.credential,
             google_requests.Request(),
             GOOGLE_CLIENT_ID
         )
 
-    except ValueError as e:
-        print("GOOGLE TOKEN VERIFICATION ERROR:", str(e))
+    except Exception:
+
         raise HTTPException(
-            status_code=401,
-            detail="Google token verification failed. Check backend logs."
+            401,
+            "Google token verification failed."
         )
 
-    except Exception as e:
-        print("GOOGLE AUTH ERROR:", repr(e))
+    if not info.get("email_verified"):
+
         raise HTTPException(
-            status_code=401,
-            detail="Google authentication failed."
+            403,
+            "Your Google email is not verified."
         )
 
-    if not google_user.get("email_verified"):
-        raise HTTPException(
-            status_code=403,
-            detail="Your Google email is not verified."
-        )
-
-    google_id = google_user.get("sub")
-    email = google_user.get("email")
-    name = google_user.get("name", email.split("@")[0])
-    picture = google_user.get("picture")
+    google_id = info.get("sub")
+    email = info.get("email")
 
     if not google_id or not email:
+
         raise HTTPException(
-            status_code=400,
-            detail="Google account information is incomplete."
+            400,
+            "Google account information is incomplete."
         )
+
+    name = info.get(
+        "name",
+        email.split("@")[0]
+    )
+
+    picture = info.get("picture")
 
     with get_connection() as conn:
 
         user = conn.execute(
-            "SELECT * FROM users WHERE google_id = ?",
+            "SELECT * FROM users WHERE google_id=?",
             (google_id,)
         ).fetchone()
 
         if user:
-            conn.execute("""
-                UPDATE users
-                SET name = ?, email = ?, picture = ?
-                WHERE id = ?
-            """, (name, email, picture, user["id"]))
 
             user_id = user["id"]
 
+            conn.execute(
+                """
+                UPDATE users
+                SET name=?, email=?, picture=?
+                WHERE id=?
+                """,
+                (name, email, picture, user_id)
+            )
+
         else:
-            # Do not silently link a different Google identity
-            # to an existing email account.
-            existing_email = conn.execute(
-                "SELECT id FROM users WHERE email = ?",
+
+            existing = conn.execute(
+                "SELECT id FROM users WHERE email=?",
                 (email,)
             ).fetchone()
 
-            if existing_email:
+            if existing:
+
                 raise HTTPException(
-                    status_code=409,
-                    detail="This email is already associated with another account."
+                    409,
+                    "Email already associated with another account."
                 )
 
-            cursor = conn.execute("""
-                INSERT INTO users (google_id, email, name, picture)
+            cursor = conn.execute(
+                """
+                INSERT INTO users(
+                    google_id,
+                    email,
+                    name,
+                    picture
+                )
                 VALUES (?, ?, ?, ?)
-            """, (google_id, email, name, picture))
+                """,
+                (google_id, email, name, picture)
+            )
 
             user_id = cursor.lastrowid
 
         conn.commit()
 
-    # Establish a fresh server-verified session.
     request.session.clear()
     request.session["user_id"] = user_id
 
@@ -223,34 +314,47 @@ def google_login(data: GoogleLogin, request: Request):
 
 
 @app.get("/api/auth/me")
-def current_user(request: Request):
-    user = get_current_user(request)
+def auth_me(request: Request):
 
-    return {"user": user}
+    return {
+        "user": get_current_user(request)
+    }
 
 
 @app.post("/api/auth/logout")
 def logout(request: Request):
+
     request.session.clear()
-    return {"message": "Logged out successfully."}
 
+    return {
+        "message": "Logged out successfully."
+    }
 
-# ---------------- DASHBOARD ----------------
 
 @app.get("/api/dashboard")
 def dashboard(request: Request):
+
     user = get_current_user(request)
 
     with get_connection() as conn:
+
         resumes = conn.execute(
-            "SELECT COUNT(*) AS count FROM resumes WHERE user_id = ?",
+            """
+            SELECT COUNT(*) n
+            FROM resumes
+            WHERE user_id=?
+            """,
             (user["id"],)
-        ).fetchone()["count"]
+        ).fetchone()["n"]
 
         jobs = conn.execute(
-            "SELECT COUNT(*) AS count FROM jobs WHERE user_id = ?",
+            """
+            SELECT COUNT(*) n
+            FROM jobs
+            WHERE user_id=?
+            """,
             (user["id"],)
-        ).fetchone()["count"]
+        ).fetchone()["n"]
 
     return {
         "total_resumes": resumes,
@@ -258,22 +362,38 @@ def dashboard(request: Request):
     }
 
 
-# ---------------- RESUMES ----------------
+# -----------------------------
+# Resume management
+# -----------------------------
 
 @app.get("/api/resumes")
 def list_resumes(request: Request):
+
     user = get_current_user(request)
 
     with get_connection() as conn:
-        rows = conn.execute("""
-            SELECT id, filename, skills, experience_years,
-                   education, created_at
-            FROM resumes
-            WHERE user_id = ?
-            ORDER BY id DESC
-        """, (user["id"],)).fetchall()
 
-    return [row_to_resume(row) for row in rows]
+        rows = conn.execute(
+            """
+            SELECT
+                id,
+                filename,
+                skills,
+                experience_years,
+                education,
+                created_at,
+                parsed_json
+            FROM resumes
+            WHERE user_id=?
+            ORDER BY id DESC
+            """,
+            (user["id"],)
+        ).fetchall()
+
+    return [
+        resume_dict(row)
+        for row in rows
+    ]
 
 
 @app.post("/api/resumes")
@@ -281,205 +401,316 @@ async def upload_resume(
     request: Request,
     file: UploadFile = File(...)
 ):
+
     user = get_current_user(request)
 
-    if not file.filename or not file.filename.lower().endswith(".pdf"):
+    if (
+        not file.filename
+        or not file.filename.lower().endswith(".pdf")
+    ):
         raise HTTPException(
-            status_code=400,
-            detail="Only PDF files are supported."
+            400,
+            "Only PDF files are supported."
         )
 
     content = await file.read()
 
     if len(content) > 10 * 1024 * 1024:
+
         raise HTTPException(
-            status_code=413,
-            detail="PDF must be 10 MB or smaller."
+            413,
+            "PDF must be 10 MB or smaller."
         )
 
     try:
-        with fitz.open(stream=content, filetype="pdf") as pdf:
-            text = "\n".join(page.get_text() for page in pdf)
+
+        with fitz.open(
+            stream=content,
+            filetype="pdf"
+        ) as pdf:
+
+            text = "\n".join(
+                page.get_text()
+                for page in pdf
+            )
 
     except Exception:
+
         raise HTTPException(
-            status_code=400,
-            detail="Unable to read this PDF."
+            400,
+            "Unable to read this PDF."
         )
 
     if not text.strip():
+
         raise HTTPException(
-            status_code=422,
-            detail="No selectable text found."
+            422,
+            "No selectable text found. Scanned PDFs need OCR."
         )
 
-    skills = extract_skills(text)
-    experience = extract_experience(text)
-    education = extract_education(text)
+    parsed = parse_resume(text)
 
     with get_connection() as conn:
-        cursor = conn.execute("""
-            INSERT INTO resumes (
-                filename, text, skills, experience_years,
-                education, user_id
+
+        cursor = conn.execute(
+            """
+            INSERT INTO resumes(
+                filename,
+                text,
+                skills,
+                experience_years,
+                education,
+                user_id,
+                parsed_json
             )
-            VALUES (?, ?, ?, ?, ?, ?)
-        """, (
-            file.filename,
-            text,
-            json.dumps(skills),
-            experience,
-            education,
-            user["id"]
-        ))
+            VALUES (?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                file.filename,
+                text,
+                json.dumps(parsed["skills"]),
+                parsed["experience_years"],
+                parsed["education"],
+                user["id"],
+                json.dumps(parsed)
+            )
+        )
 
         resume_id = cursor.lastrowid
+
         conn.commit()
 
     return {
         "id": resume_id,
         "filename": file.filename,
-        "skills": skills,
-        "experience_years": experience,
-        "education": education,
+        **parsed,
         "message": "Resume uploaded successfully."
     }
 
 
-@app.delete("/api/resumes/{resume_id}")
-def delete_resume(resume_id: int, request: Request):
+@app.get("/api/resumes/{resume_id}")
+def get_resume(
+    resume_id: int,
+    request: Request
+):
+
     user = get_current_user(request)
 
     with get_connection() as conn:
-        cursor = conn.execute("""
+
+        resume = owned_resume(
+            conn,
+            resume_id,
+            user["id"]
+        )
+
+    resume.pop("text", None)
+
+    return resume
+
+
+@app.delete("/api/resumes/{resume_id}")
+def delete_resume(
+    resume_id: int,
+    request: Request
+):
+
+    user = get_current_user(request)
+
+    with get_connection() as conn:
+
+        cursor = conn.execute(
+            """
             DELETE FROM resumes
-            WHERE id = ? AND user_id = ?
-        """, (resume_id, user["id"]))
+            WHERE id=? AND user_id=?
+            """,
+            (resume_id, user["id"])
+        )
 
         conn.commit()
 
-    if cursor.rowcount == 0:
-        raise HTTPException(
-            status_code=404,
-            detail="Resume not found."
-        )
+    if not cursor.rowcount:
+        raise HTTPException(404, "Resume not found.")
 
     return {"message": "Resume deleted."}
 
 
-# ---------------- JOBS ----------------
+# -----------------------------
+# Job management
+# -----------------------------
+
+@app.post("/api/jobs/extract-url")
+def extract_job_url(
+    data: JobUrlRequest,
+    request: Request
+):
+
+    get_current_user(request)
+
+    return extract_job_from_url(data.url)
+
 
 @app.get("/api/jobs")
 def list_jobs(request: Request):
+
     user = get_current_user(request)
 
     with get_connection() as conn:
-        rows = conn.execute("""
-            SELECT id, title, skills, min_experience,
-                   education, created_at
-            FROM jobs
-            WHERE user_id = ?
-            ORDER BY id DESC
-        """, (user["id"],)).fetchall()
 
-    return [row_to_job(row) for row in rows]
+        rows = conn.execute(
+            """
+            SELECT *
+            FROM jobs
+            WHERE user_id=?
+            ORDER BY id DESC
+            """,
+            (user["id"],)
+        ).fetchall()
+
+        bookmarked = {
+            row["job_id"]
+            for row in conn.execute(
+                """
+                SELECT job_id
+                FROM bookmarks
+                WHERE user_id=?
+                """,
+                (user["id"],)
+            )
+        }
+
+    result = [
+        job_dict(row)
+        for row in rows
+    ]
+
+    for job in result:
+
+        job.pop("description", None)
+
+        job["bookmarked"] = (
+            job["id"] in bookmarked
+        )
+
+    return result
 
 
 @app.post("/api/jobs")
-def create_job(job: JobCreate, request: Request):
+def create_job(
+    job: JobCreate,
+    request: Request
+):
+
     user = get_current_user(request)
 
-    skills = extract_skills(job.description)
+    skills = extract_skills(
+        job.description
+    )
 
     with get_connection() as conn:
-        cursor = conn.execute("""
-            INSERT INTO jobs (
-                title, description, skills,
-                min_experience, education, user_id
+
+        cursor = conn.execute(
+            """
+            INSERT INTO jobs(
+                title,
+                description,
+                skills,
+                min_experience,
+                education,
+                user_id,
+                source_url
             )
-            VALUES (?, ?, ?, ?, ?, ?)
-        """, (
-            job.title.strip(),
-            job.description.strip(),
-            json.dumps(skills),
-            job.min_experience,
-            job.education.strip(),
-            user["id"]
-        ))
+            VALUES (?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                job.title.strip(),
+                job.description.strip(),
+                json.dumps(skills),
+                job.min_experience,
+                job.education.strip(),
+                user["id"],
+                job.source_url
+            )
+        )
 
         job_id = cursor.lastrowid
+
         conn.commit()
 
     return {
         "id": job_id,
         "title": job.title.strip(),
         "skills": skills,
-        "min_experience": job.min_experience,
-        "education": job.education.strip()
+        "source_url": job.source_url
     }
 
 
 @app.delete("/api/jobs/{job_id}")
-def delete_job(job_id: int, request: Request):
+def delete_job(
+    job_id: int,
+    request: Request
+):
+
     user = get_current_user(request)
 
     with get_connection() as conn:
-        cursor = conn.execute("""
+
+        cursor = conn.execute(
+            """
             DELETE FROM jobs
-            WHERE id = ? AND user_id = ?
-        """, (job_id, user["id"]))
+            WHERE id=? AND user_id=?
+            """,
+            (job_id, user["id"])
+        )
 
         conn.commit()
 
-    if cursor.rowcount == 0:
-        raise HTTPException(
-            status_code=404,
-            detail="Job not found."
-        )
+    if not cursor.rowcount:
+        raise HTTPException(404, "Job not found.")
 
     return {"message": "Job deleted."}
 
 
-# ---------------- MATCHING ----------------
+# -----------------------------
+# Feature 1 + 2
+# Hybrid matching and explainability
+# -----------------------------
 
 @app.get("/api/jobs/{job_id}/matches")
-def get_matches(job_id: int, request: Request):
+def get_matches(
+    job_id: int,
+    request: Request
+):
+
     user = get_current_user(request)
 
     with get_connection() as conn:
-        job_row = conn.execute("""
-            SELECT * FROM jobs
-            WHERE id = ? AND user_id = ?
-        """, (job_id, user["id"])).fetchone()
 
-        if not job_row:
-            raise HTTPException(
-                status_code=404,
-                detail="Job not found."
-            )
+        job = owned_job(
+            conn,
+            job_id,
+            user["id"]
+        )
 
-        resume_rows = conn.execute("""
-            SELECT * FROM resumes
-            WHERE user_id = ?
+        rows = conn.execute(
+            """
+            SELECT *
+            FROM resumes
+            WHERE user_id=?
             ORDER BY id DESC
-        """, (user["id"],)).fetchall()
+            """,
+            (user["id"],)
+        ).fetchall()
 
-    job = dict(job_row)
-    job["skills"] = json.loads(job["skills"])
-
-    resumes = []
-
-    for row in resume_rows:
-        item = dict(row)
-        item["skills"] = json.loads(item["skills"])
-        resumes.append(item)
-
-    results = [
-        calculate_match(resume, job)
-        for resume in resumes
+    matches = [
+        calculate_match(
+            resume_dict(row),
+            job
+        )
+        for row in rows
     ]
 
-    results.sort(
+    matches.sort(
         key=lambda item: item["score"],
         reverse=True
     )
@@ -490,5 +721,204 @@ def get_matches(job_id: int, request: Request):
             "title": job["title"],
             "skills": job["skills"]
         },
-        "matches": results
+        "matches": matches
+    }
+
+
+# -----------------------------
+# Feature 5
+# Personalized recommendations
+# -----------------------------
+
+@app.get("/api/resumes/{resume_id}/recommendations")
+def recommendations(
+    resume_id: int,
+    request: Request,
+    limit: int = 10,
+    min_score: float = 0
+):
+
+    user = get_current_user(request)
+
+    if not 1 <= limit <= 50:
+        raise HTTPException(400, "Invalid limit.")
+
+    if not 0 <= min_score <= 100:
+        raise HTTPException(400, "Invalid minimum score.")
+
+    with get_connection() as conn:
+
+        resume = owned_resume(
+            conn,
+            resume_id,
+            user["id"]
+        )
+
+        jobs = [
+            job_dict(row)
+            for row in conn.execute(
+                """
+                SELECT *
+                FROM jobs
+                WHERE user_id=?
+                """,
+                (user["id"],)
+            ).fetchall()
+        ]
+
+        bookmarks = {
+            row["job_id"]
+            for row in conn.execute(
+                """
+                SELECT job_id
+                FROM bookmarks
+                WHERE user_id=?
+                """,
+                (user["id"],)
+            )
+        }
+
+    result = recommend_jobs(
+        resume,
+        jobs,
+        limit,
+        min_score
+    )
+
+    for item in result:
+
+        item["bookmarked"] = (
+            item["job_id"] in bookmarks
+        )
+
+    return {
+        "resume_id": resume_id,
+        "recommendations": result
+    }
+
+
+# -----------------------------
+# Feature 6
+# Skill-gap analysis
+# -----------------------------
+
+@app.get("/api/resumes/{resume_id}/skill-gaps")
+def skill_gaps(
+    resume_id: int,
+    request: Request
+):
+
+    user = get_current_user(request)
+
+    with get_connection() as conn:
+
+        resume = owned_resume(
+            conn,
+            resume_id,
+            user["id"]
+        )
+
+        jobs = [
+            job_dict(row)
+            for row in conn.execute(
+                """
+                SELECT *
+                FROM jobs
+                WHERE user_id=?
+                """,
+                (user["id"],)
+            ).fetchall()
+        ]
+
+    return analyze_skill_gaps(
+        resume,
+        jobs
+    )
+
+
+# -----------------------------
+# Feature 7
+# Resume improvement assistant
+# -----------------------------
+
+@app.post(
+    "/api/resumes/{resume_id}/jobs/{job_id}/improvements"
+)
+def resume_improvements(
+    resume_id: int,
+    job_id: int,
+    request: Request
+):
+
+    user = get_current_user(request)
+
+    with get_connection() as conn:
+
+        resume = owned_resume(
+            conn,
+            resume_id,
+            user["id"]
+        )
+
+        job = owned_job(
+            conn,
+            job_id,
+            user["id"]
+        )
+
+    return suggest_resume_improvements(
+        resume,
+        job
+    )
+
+
+# -----------------------------
+# Bookmarks
+# -----------------------------
+
+@app.put("/api/jobs/{job_id}/bookmark")
+def bookmark_job(
+    job_id: int,
+    data: BookmarkRequest,
+    request: Request
+):
+
+    user = get_current_user(request)
+
+    with get_connection() as conn:
+
+        owned_job(
+            conn,
+            job_id,
+            user["id"]
+        )
+
+        if data.bookmarked:
+
+            conn.execute(
+                """
+                INSERT OR IGNORE INTO bookmarks(
+                    user_id,
+                    job_id
+                )
+                VALUES (?, ?)
+                """,
+                (user["id"], job_id)
+            )
+
+        else:
+
+            conn.execute(
+                """
+                DELETE FROM bookmarks
+                WHERE user_id=? AND job_id=?
+                """,
+                (user["id"], job_id)
+            )
+
+        conn.commit()
+
+    return {
+        "job_id": job_id,
+        "bookmarked": data.bookmarked
     }

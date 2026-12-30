@@ -1,4 +1,3 @@
-
 import sqlite3
 from pathlib import Path
 
@@ -6,14 +5,19 @@ DB_PATH = Path(__file__).resolve().parents[1] / "smartmatch.db"
 
 
 def get_connection():
-    connection = sqlite3.connect(DB_PATH)
-    connection.row_factory = sqlite3.Row
-    connection.execute("PRAGMA foreign_keys = ON")
-    return connection
+    conn = sqlite3.connect(DB_PATH, timeout=30)
+    conn.row_factory = sqlite3.Row
+
+    conn.execute("PRAGMA foreign_keys = ON")
+    conn.execute("PRAGMA busy_timeout = 30000")
+
+    return conn
 
 
 def init_db():
+
     with get_connection() as conn:
+
         conn.execute("""
             CREATE TABLE IF NOT EXISTS users (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -21,7 +25,7 @@ def init_db():
                 email TEXT UNIQUE NOT NULL,
                 name TEXT NOT NULL,
                 picture TEXT,
-                created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+                created_at TEXT DEFAULT CURRENT_TIMESTAMP
             )
         """)
 
@@ -31,9 +35,11 @@ def init_db():
                 filename TEXT NOT NULL,
                 text TEXT NOT NULL,
                 skills TEXT NOT NULL,
-                experience_years REAL NOT NULL DEFAULT 0,
-                education TEXT NOT NULL DEFAULT '',
-                created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+                experience_years REAL DEFAULT 0,
+                education TEXT DEFAULT '',
+                created_at TEXT DEFAULT CURRENT_TIMESTAMP,
+                user_id INTEGER REFERENCES users(id),
+                parsed_json TEXT NOT NULL DEFAULT '{}'
             )
         """)
 
@@ -43,34 +49,54 @@ def init_db():
                 title TEXT NOT NULL,
                 description TEXT NOT NULL,
                 skills TEXT NOT NULL,
-                min_experience REAL NOT NULL DEFAULT 0,
-                education TEXT NOT NULL DEFAULT '',
-                created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+                min_experience REAL DEFAULT 0,
+                education TEXT DEFAULT '',
+                created_at TEXT DEFAULT CURRENT_TIMESTAMP,
+                user_id INTEGER REFERENCES users(id),
+                source_url TEXT
             )
         """)
 
-        # Add ownership columns to existing databases.
-        resume_columns = {
-            row["name"]
-            for row in conn.execute("PRAGMA table_info(resumes)")
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS bookmarks (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                user_id INTEGER NOT NULL REFERENCES users(id),
+                job_id INTEGER NOT NULL REFERENCES jobs(id)
+                    ON DELETE CASCADE,
+                created_at TEXT DEFAULT CURRENT_TIMESTAMP,
+                UNIQUE(user_id, job_id)
+            )
+        """)
+
+        # Migrate existing tables without deleting user data.
+
+        migrations = {
+            "resumes": {
+                "user_id": "INTEGER REFERENCES users(id)",
+                "parsed_json": "TEXT NOT NULL DEFAULT '{}'"
+            },
+            "jobs": {
+                "user_id": "INTEGER REFERENCES users(id)",
+                "source_url": "TEXT"
+            }
         }
 
-        job_columns = {
-            row["name"]
-            for row in conn.execute("PRAGMA table_info(jobs)")
-        }
+        for table, columns_to_add in migrations.items():
 
-        if "user_id" not in resume_columns:
-            conn.execute("""
-                ALTER TABLE resumes
-                ADD COLUMN user_id INTEGER REFERENCES users(id)
-            """)
+            existing_columns = {
+                row["name"]
+                for row in conn.execute(
+                    f"PRAGMA table_info({table})"
+                )
+            }
 
-        if "user_id" not in job_columns:
-            conn.execute("""
-                ALTER TABLE jobs
-                ADD COLUMN user_id INTEGER REFERENCES users(id)
-            """)
+            for column, definition in columns_to_add.items():
+
+                if column not in existing_columns:
+                    conn.execute(
+                        f"ALTER TABLE {table} "
+                        f"ADD COLUMN {column} {definition}"
+                    )
 
         conn.execute("""
             CREATE INDEX IF NOT EXISTS idx_resumes_user
@@ -80,6 +106,11 @@ def init_db():
         conn.execute("""
             CREATE INDEX IF NOT EXISTS idx_jobs_user
             ON jobs(user_id)
+        """)
+
+        conn.execute("""
+            CREATE INDEX IF NOT EXISTS idx_bookmarks_user
+            ON bookmarks(user_id)
         """)
 
         conn.commit()
